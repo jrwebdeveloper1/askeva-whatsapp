@@ -5,6 +5,9 @@ namespace Askeva\WhatsApp\Facades;
 use Illuminate\Support\Facades\Facade;
 
 /**
+ * @method static \Askeva\WhatsApp\AskEvaClient forTenant(int|string|\Askeva\WhatsApp\Contracts\AskevaTenantAccount $tenant)
+ * @method static \Askeva\WhatsApp\AskEvaClient withCredentials(?string $token, ?string $baseUrl = null, int|string|null $tenantId = null)
+ * @method static int|string|null getTenantId()
  * @method static array sendTemplateMessage(array $payload)
  * @method static array sendTextTemplate(string $to, string $templateName, string $languageCode = 'en')
  * @method static array sendTextWithVariables(string $to, string $templateName, array $variables, string $languageCode = 'en')

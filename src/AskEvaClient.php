@@ -2,6 +2,11 @@
 
 namespace Askeva\WhatsApp;
 
+use Askeva\WhatsApp\Contracts\AskevaTenantAccount;
+use Askeva\WhatsApp\Contracts\TenantResolverInterface;
+use Askeva\WhatsApp\Events\AskevaMessageFailed;
+use Askeva\WhatsApp\Events\AskevaMessageSent;
+use Askeva\WhatsApp\Models\AskevaAccount;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
@@ -9,11 +14,56 @@ class AskEvaClient
 {
     protected $baseUrl;
     protected $token;
+    protected int|string|null $tenantId = null;
 
-    public function __construct($baseUrl, $token)
+    public function __construct($baseUrl, $token, int|string|null $tenantId = null)
     {
         $this->baseUrl = $baseUrl;
         $this->token = $token;
+        $this->tenantId = $tenantId;
+    }
+
+    /**
+     * Return a cloned client scoped to a specific tenant ID or account model.
+     */
+    public function forTenant(int|string|AskevaTenantAccount $tenant): self
+    {
+        if ($tenant instanceof AskevaTenantAccount) {
+            return $this->withCredentials(
+                $tenant->getAskevaToken(),
+                $tenant->getAskevaBaseUrl() ?: $this->baseUrl,
+                $tenant->getTenantId()
+            );
+        }
+
+        $account = $this->findAccountForTenant($tenant);
+
+        return $this->withCredentials(
+            $account?->getAskevaToken(),
+            $account?->getAskevaBaseUrl() ?: $this->baseUrl,
+            $tenant
+        );
+    }
+
+    /**
+     * Return a cloned client with explicit credentials.
+     */
+    public function withCredentials(?string $token, ?string $baseUrl = null, int|string|null $tenantId = null): self
+    {
+        $clone = clone $this;
+        $clone->token = $token;
+        $clone->baseUrl = $baseUrl ?: $this->baseUrl;
+        $clone->tenantId = $tenantId;
+
+        return $clone;
+    }
+
+    /**
+     * Get the currently scoped tenant ID, if any.
+     */
+    public function getTenantId(): int|string|null
+    {
+        return $this->tenantId;
     }
 
     /**
@@ -24,16 +74,25 @@ class AskEvaClient
      */
     public function sendTemplateMessage(array $payload): array
     {
-        if (empty($this->token) || empty($this->baseUrl)) {
-            Log::error('Askeva API error: Token or Base URL is not configured.');
-            return [
+        [$baseUrl, $token, $tenantId] = $this->resolveCredentials();
+
+        if (empty($token) || empty($baseUrl)) {
+            Log::error('Askeva API error: Token or Base URL is not configured.', [
+                'tenant_id' => $tenantId,
+            ]);
+
+            $error = [
                 'error' => true,
                 'status' => 500,
                 'message' => 'API Token or Base URL is not configured (ASKEVA_TOKEN / ASKEVA_BASE_URL).'
             ];
+
+            event(new AskevaMessageFailed($tenantId, $payload, $error));
+
+            return $error;
         }
 
-        $url = "{$this->baseUrl}?token={$this->token}";
+        $url = "{$baseUrl}?token={$token}";
 
         try {
             $response = Http::withHeaders([
@@ -41,24 +100,107 @@ class AskEvaClient
             ])->post($url, $payload);
 
             if ($response->successful()) {
-                Log::info('Askeva message sent successfully', ['response' => $response->json()]);
-                return $response->json();
+                $data = $response->json() ?? [];
+                Log::info('Askeva message sent successfully', [
+                    'tenant_id' => $tenantId,
+                    'response' => $data,
+                ]);
+                event(new AskevaMessageSent($tenantId, $payload, $data));
+
+                return $data;
             }
 
-            Log::error('Askeva API error', ['status' => $response->status(), 'body' => $response->body()]);
-            return [
+            Log::error('Askeva API error', [
+                'tenant_id' => $tenantId,
+                'status' => $response->status(),
+                'body' => $response->body(),
+            ]);
+
+            $error = [
                 'error' => true,
                 'status' => $response->status(),
                 'message' => 'Failed to send message: ' . $response->body()
             ];
+
+            event(new AskevaMessageFailed($tenantId, $payload, $error));
+
+            return $error;
         } catch (\Exception $e) {
-            Log::error('Askeva API Exception: ' . $e->getMessage());
-            return [
+            Log::error('Askeva API Exception: ' . $e->getMessage(), [
+                'tenant_id' => $tenantId,
+            ]);
+
+            $error = [
                 'error' => true,
                 'status' => 500,
                 'message' => $e->getMessage()
             ];
+
+            event(new AskevaMessageFailed($tenantId, $payload, $error));
+
+            return $error;
         }
+    }
+
+    /**
+     * Resolve credentials for the current call without mutating singleton state.
+     *
+     * @return array{0: ?string, 1: ?string, 2: int|string|null}
+     */
+    protected function resolveCredentials(): array
+    {
+        if ($this->tenantId !== null) {
+            return [$this->baseUrl, $this->token, $this->tenantId];
+        }
+
+        if (config('askeva.multi_tenancy.enabled', false)) {
+            $resolvedTenantId = $this->resolveTenantIdFromHost();
+
+            if ($resolvedTenantId !== null) {
+                $account = $this->findAccountForTenant($resolvedTenantId);
+
+                return [
+                    $account?->getAskevaBaseUrl() ?: $this->baseUrl,
+                    $account?->getAskevaToken(),
+                    $resolvedTenantId,
+                ];
+            }
+        }
+
+        return [$this->baseUrl, $this->token, null];
+    }
+
+    protected function resolveTenantIdFromHost(): int|string|null
+    {
+        $resolver = config('askeva.multi_tenancy.resolver');
+
+        if (is_callable($resolver)) {
+            return $resolver();
+        }
+
+        if (is_string($resolver) && class_exists($resolver)) {
+            $instance = app($resolver);
+            if ($instance instanceof TenantResolverInterface) {
+                return $instance->resolve();
+            }
+        }
+
+        if (app()->bound(TenantResolverInterface::class)) {
+            return app(TenantResolverInterface::class)->resolve();
+        }
+
+        return null;
+    }
+
+    protected function findAccountForTenant(int|string $tenantId): ?AskevaTenantAccount
+    {
+        $modelClass = config('askeva.multi_tenancy.account_model', AskevaAccount::class);
+        $tenantColumn = config('askeva.multi_tenancy.tenant_column', 'tenant_id');
+
+        return $modelClass::query()
+            ->where($tenantColumn, $tenantId)
+            ->where('is_active', true)
+            ->first();
     }
 
     /**

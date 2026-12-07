@@ -116,5 +116,81 @@ AskEva::sendDocumentWithVariables(
 AskEva::sendAuthenticationTemplate('919876543210', 'auth_otp_template', '123456', 'en');
 ```
 
+## SaaS / Multi-Tenant Usage
+
+Multi-tenancy is **opt-in** and disabled by default (`multi_tenancy.enabled = false`), so existing single-tenant installations are completely unaffected.
+
+### 1. Enable Multi-Tenancy & Configure `tenant_id` Type
+
+In `.env` or `config/askeva.php`:
+
+```env
+ASKEVA_MULTI_TENANCY=true
+# Supported types: bigint, uuid, string
+ASKEVA_TENANT_ID_TYPE=bigint
+ASKEVA_CONFIG_UI=true
+```
+
+Run `php artisan migrate` to create `askeva_accounts` and add the nullable `tenant_id` column to `askeva_webhooks`.
+
+### 2. Configure Tenant Resolution
+
+Register a `TenantResolverInterface` implementation (or closure) in `config/askeva.php`:
+
+```php
+'multi_tenancy' => [
+    'enabled' => true,
+    'tenant_id_type' => 'bigint', // 'bigint', 'uuid', or 'string'
+    'resolver' => \App\Services\AskevaTenantResolver::class,
+],
+```
+
+```php
+namespace App\Services;
+
+use Askeva\WhatsApp\Contracts\TenantResolverInterface;
+
+class AskevaTenantResolver implements TenantResolverInterface
+{
+    public function resolve(): int|string|null
+    {
+        return auth()->user()?->tenant_id;
+    }
+}
+```
+
+### 3. Sending Messages for a Tenant
+
+You can either use the **exact same Facade calls** (auto-resolved via `TenantResolverInterface`) or scope explicitly:
+
+```php
+// Auto-resolved from the active tenant
+AskEva::sendTextTemplate('919876543210', 'hello_world_template', 'en');
+
+// Explicit tenant ID (safe for queues & Laravel Octane)
+AskEva::forTenant($tenantId)->sendTextTemplate('919876543210', 'hello_world_template', 'en');
+
+// Direct credentials
+AskEva::withCredentials($token, $baseUrl, $tenantId)->sendTextTemplate('919876543210', 'hello_world_template', 'en');
+```
+
+### 4. Tenant WhatsApp Configuration Page
+
+When `ASKEVA_CONFIG_UI=true`, tenants can visit `/askeva/settings` (configurable via `config_ui.prefix` and `config_ui.middleware`) to:
+- Copy their unique tenant webhook URL: `https://your-domain.com/askeva/webhook/{tenantKey}`
+- Copy/set their **Webhook Verify Token**
+- Save their **AskEva API Token** (encrypted at rest), **Business Phone Number ID**, and **Display Phone Number**
+
+To customize the view, publish it:
+
+```bash
+php artisan vendor:publish --tag=askeva-views
+```
+
+### 5. Per-Tenant Webhooks & Events
+
+- **Per-Tenant URL**: `GET/POST /askeva/webhook/{tenantKey}` verifies using the tenant's `webhook_verify_token` and stores `AskevaWebhook` tagged with `tenant_id`.
+- **Events**: Listen to `AskevaMessageSent`, `AskevaMessageFailed`, and `AskevaWebhookReceived` for usage metering, billing, or real-time inbox updates.
+
 ## License
 The MIT License (MIT). Please see License File for more information.

@@ -30,13 +30,26 @@ class AskEvaServiceProvider extends ServiceProvider
      */
     public function boot()
     {
-        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
-        $this->loadRoutesFrom(__DIR__.'/../routes/webhooks.php');
+        $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
+        $this->loadRoutesFrom(__DIR__ . '/../routes/webhooks.php');
+        $this->loadViewsFrom(__DIR__ . '/../resources/views', 'askeva');
+
+        if (config('askeva.config_ui.enabled', false)) {
+            $this->loadRoutesFrom(__DIR__ . '/../routes/web.php');
+        }
 
         if ($this->app->runningInConsole()) {
             $this->publishes([
                 __DIR__ . '/../config/askeva.php' => config_path('askeva.php'),
             ], 'askeva-config');
+
+            $this->publishes([
+                __DIR__ . '/../database/migrations' => database_path('migrations'),
+            ], 'askeva-migrations');
+
+            $this->publishes([
+                __DIR__ . '/../resources/views' => resource_path('views/vendor/askeva'),
+            ], 'askeva-views');
         }
     }
 }
